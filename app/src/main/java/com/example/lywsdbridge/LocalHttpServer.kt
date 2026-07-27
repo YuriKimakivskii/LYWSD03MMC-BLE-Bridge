@@ -26,7 +26,7 @@ class LocalHttpServer(
 
         acceptThread = Thread({
             try {
-                val socket = ServerSocket(port, 16, InetAddress.getByName("127.0.0.1"))
+                val socket = ServerSocket(port, 16, InetAddress.getByName("0.0.0.0"))
                 serverSocket = socket
                 SensorState.setStatus("HTTP API запущено; пошук датчика")
 
@@ -91,7 +91,8 @@ class LocalHttpServer(
                         .put("ok", true)
                         .put("service_running", SensorState.snapshot().serviceRunning)
                         .put("port", port)
-                        .put("bind", "127.0.0.1")
+                        .put("bind", "0.0.0.0")
+                        .put("lan_url", NetworkUtils.latestApiUrl())
                         .toString(),
                 )
 

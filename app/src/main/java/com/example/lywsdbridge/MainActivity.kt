@@ -137,7 +137,7 @@ class MainActivity : Activity() {
             Toast.makeText(this, "Сервіс зупиняється", Toast.LENGTH_SHORT).show()
         }
         val copyButton = actionButton("Скопіювати адресу API") {
-            val url = "http://127.0.0.1:${AppConfig.HTTP_PORT}/api/latest"
+            val url = NetworkUtils.latestApiUrl()
             val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             clipboard.setPrimaryClip(ClipData.newPlainText("LYWSD API", url))
             Toast.makeText(this, "Адресу API скопійовано", Toast.LENGTH_SHORT).show()
@@ -157,7 +157,7 @@ class MainActivity : Activity() {
         root.addView(settingsButton)
 
         root.addView(TextView(this).apply {
-            text = "Termux: curl http://127.0.0.1:${AppConfig.HTTP_PORT}/api/latest"
+            text = "На цьому телефоні: curl http://127.0.0.1:${AppConfig.HTTP_PORT}/api/latest\nЛокальна мережа: ${NetworkUtils.latestApiUrl()}"
             textSize = 12f
             typeface = Typeface.MONOSPACE
             setTextColor(Color.rgb(86, 103, 123))

@@ -33,7 +33,8 @@ data class SensorSnapshot(
         putNullable("rssi", rssi)
         putNullable("updated_at", updatedAt)
         putNullable("error", error)
-        put("api", "http://127.0.0.1:${AppConfig.HTTP_PORT}/api/latest")
+        put("api_local", "http://127.0.0.1:${AppConfig.HTTP_PORT}/api/latest")
+        put("api_lan", NetworkUtils.latestApiUrl())
     }
 }
 
