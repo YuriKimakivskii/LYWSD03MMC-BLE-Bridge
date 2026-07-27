@@ -15,7 +15,6 @@ import android.bluetooth.BluetoothGattDescriptor
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
 import android.bluetooth.le.ScanCallback
-import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
 import android.content.Context
@@ -39,6 +38,8 @@ class BleBridgeService : Service() {
     private var bluetoothGatt: BluetoothGatt? = null
     private var dataCharacteristic: BluetoothGattCharacteristic? = null
     private var reconnectAttempt = 0
+    private val seenDevices = linkedSetOf<String>()
+    private var directConnectInProgress = false
 
     override fun onCreate() {
         super.onCreate()
@@ -123,26 +124,40 @@ class BleBridgeService : Service() {
             return
         }
 
-        val filter = ScanFilter.Builder()
-            .setDeviceAddress(AppConfig.TARGET_MAC)
-            .build()
+        // Не застосовуємо апаратний фільтр за MAC. Частина Android-пристроїв
+        // не повертає результат через такий фільтр, а деякі BLE-периферійні
+        // пристрої можуть рекламуватися з приватною адресою. Замість цього
+        // скануємо всі пакети й зіставляємо MAC або назву в callback.
+        seenDevices.clear()
+        directConnectInProgress = false
 
         val settings = ScanSettings.Builder()
             .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+            .setCallbackType(ScanSettings.CALLBACK_TYPE_ALL_MATCHES)
             .setReportDelay(0L)
             .build()
 
         try {
-            scanner.startScan(listOf(filter), settings, scanCallback)
+            scanner.startScan(emptyList(), settings, scanCallback)
             scannerActive = true
-            SensorState.setStatus("Пошук ${AppConfig.TARGET_NAME} (${AppConfig.TARGET_MAC})")
+            SensorState.setStatus(
+                "Пошук ${AppConfig.TARGET_NAME}; сканування всіх BLE-пристроїв",
+            )
             updateNotification()
 
             mainHandler.postDelayed({
                 if (scannerActive) {
                     stopScan()
-                    SensorState.setStatus("Датчик не знайдено; повторний пошук")
-                    scheduleScan(10_000L)
+                    if (seenDevices.isEmpty()) {
+                        SensorState.setStatus(
+                            "Android не повернув жодного BLE-пристрою. Перевірте дозволи, геолокацію та Bluetooth",
+                        )
+                    } else {
+                        SensorState.setStatus(
+                            "Датчик не знайдено серед ${seenDevices.size} BLE-пристроїв; пряме підключення за MAC",
+                        )
+                    }
+                    tryDirectConnectionByMac()
                 }
             }, SCAN_TIMEOUT_MS)
         } catch (error: SecurityException) {
@@ -161,6 +176,63 @@ class BleBridgeService : Service() {
             bluetoothAdapter?.bluetoothLeScanner?.stopScan(scanCallback)
         } catch (_: Exception) {
             // Сканер міг уже бути зупинений Android.
+        }
+    }
+
+    private fun safeDeviceName(result: ScanResult): String? {
+        return result.scanRecord?.deviceName
+            ?: runCatching { result.device.name }.getOrNull()
+    }
+
+    private fun isTarget(result: ScanResult): Boolean {
+        val address = runCatching { result.device.address }.getOrNull()
+        val name = safeDeviceName(result)
+
+        return address.equals(AppConfig.TARGET_MAC, ignoreCase = true) ||
+            name.equals(AppConfig.TARGET_NAME, ignoreCase = true) ||
+            name?.startsWith("LYWSD03", ignoreCase = true) == true
+    }
+
+    private fun recordScanResult(result: ScanResult) {
+        val address = runCatching { result.device.address }.getOrNull() ?: "невідома адреса"
+        val name = safeDeviceName(result) ?: "без назви"
+        val key = "$address|$name"
+        if (seenDevices.add(key)) {
+            SensorState.setStatus(
+                "BLE-пошук: ${seenDevices.size} пристр.; останній: $name · $address · ${result.rssi} dBm",
+            )
+        }
+    }
+
+    private fun tryDirectConnectionByMac() {
+        if (bluetoothGatt != null || directConnectInProgress) return
+        val adapter = bluetoothAdapter ?: run {
+            scheduleScan(10_000L)
+            return
+        }
+
+        try {
+            directConnectInProgress = true
+            val device = adapter.getRemoteDevice(AppConfig.TARGET_MAC)
+            SensorState.setStatus("Пряме BLE-підключення до ${AppConfig.TARGET_MAC}")
+            connectToDevice(device, null)
+
+            mainHandler.postDelayed({
+                if (directConnectInProgress && !SensorState.snapshot().connected) {
+                    directConnectInProgress = false
+                    SensorState.setStatus("Пряме підключення не вдалося; повторний BLE-пошук")
+                    closeGatt()
+                    scheduleScan(5_000L)
+                }
+            }, DIRECT_CONNECT_TIMEOUT_MS)
+        } catch (error: SecurityException) {
+            directConnectInProgress = false
+            SensorState.setStatus("Android заборонив пряме BLE-підключення", error.message)
+            scheduleScan(15_000L)
+        } catch (error: Exception) {
+            directConnectInProgress = false
+            SensorState.setStatus("Помилка прямого BLE-підключення", error.message)
+            scheduleScan(15_000L)
         }
     }
 
@@ -347,16 +419,17 @@ class BleBridgeService : Service() {
 
     private val scanCallback = object : ScanCallback() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
-            val device = result.device
-            if (device.address.equals(AppConfig.TARGET_MAC, ignoreCase = true)) {
-                connectToDevice(device, result.rssi)
+            recordScanResult(result)
+            if (isTarget(result)) {
+                connectToDevice(result.device, result.rssi)
             }
         }
 
         override fun onBatchScanResults(results: MutableList<ScanResult>) {
-            results.firstOrNull {
-                it.device.address.equals(AppConfig.TARGET_MAC, ignoreCase = true)
-            }?.let { connectToDevice(it.device, it.rssi) }
+            results.forEach(::recordScanResult)
+            results.firstOrNull(::isTarget)?.let {
+                connectToDevice(it.device, it.rssi)
+            }
         }
 
         override fun onScanFailed(errorCode: Int) {
@@ -371,6 +444,7 @@ class BleBridgeService : Service() {
             when (newState) {
                 BluetoothProfile.STATE_CONNECTED -> {
                     reconnectAttempt = 0
+                    directConnectInProgress = false
                     SensorState.setConnected(
                         connected = true,
                         deviceName = runCatching { gatt.device.name }.getOrNull(),
@@ -383,6 +457,7 @@ class BleBridgeService : Service() {
                 }
 
                 BluetoothProfile.STATE_DISCONNECTED -> {
+                    directConnectInProgress = false
                     SensorState.setStatus("BLE-з'єднання втрачено (status=$status)")
                     reconnectLater()
                 }
@@ -514,7 +589,8 @@ class BleBridgeService : Service() {
         const val ACTION_STOP = "com.example.lywsdbridge.action.STOP"
         private const val NOTIFICATION_CHANNEL_ID = "lywsd_ble_bridge"
         private const val NOTIFICATION_ID = 38039
-        private const val SCAN_TIMEOUT_MS = 25_000L
+        private const val SCAN_TIMEOUT_MS = 60_000L
+        private const val DIRECT_CONNECT_TIMEOUT_MS = 20_000L
         private const val READ_INTERVAL_MS = 60_000L
     }
 }
