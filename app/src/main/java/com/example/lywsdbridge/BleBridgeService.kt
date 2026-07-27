@@ -40,6 +40,10 @@ class BleBridgeService : Service() {
     private var reconnectAttempt = 0
     private val seenDevices = linkedSetOf<String>()
     private var directConnectInProgress = false
+    private var directConnectGeneration = 0
+    private var fastReconnectAttempted = false
+    private var rememberedDevice: RememberedDevice? = null
+    private var activeConnectionMode = CONNECTION_MODE_SCAN
 
     override fun onCreate() {
         super.onCreate()
@@ -53,6 +57,8 @@ class BleBridgeService : Service() {
             return
         }
 
+        rememberedDevice = DeviceMemory.load(this)
+        SensorState.setRememberedDevice(rememberedDevice)
         SensorState.markServiceRunning(true)
         httpServer = LocalHttpServer().also { it.start() }
         mainHandler.post { startBleFlow() }
@@ -62,6 +68,11 @@ class BleBridgeService : Service() {
         if (intent?.action == ACTION_STOP) {
             stopSelf()
             return START_NOT_STICKY
+        }
+
+        if (intent?.action == ACTION_FORGET_DEVICE) {
+            mainHandler.post { forgetRememberedDeviceAndRescan() }
+            return START_STICKY
         }
 
         if (!PermissionUtils.hasBlePermissions(this)) {
@@ -110,7 +121,36 @@ class BleBridgeService : Service() {
             return
         }
 
+        if (!fastReconnectAttempted && tryRememberedConnection()) {
+            return
+        }
+
         startScan()
+    }
+
+    private fun tryRememberedConnection(): Boolean {
+        val remembered = rememberedDevice ?: DeviceMemory.load(this)?.also {
+            rememberedDevice = it
+            SensorState.setRememberedDevice(it)
+        } ?: return false
+
+        fastReconnectAttempted = true
+        startDirectConnection(
+            address = remembered.address,
+            deviceName = remembered.name ?: AppConfig.TARGET_NAME,
+            rssi = remembered.lastRssi,
+            mode = CONNECTION_MODE_REMEMBERED,
+            status = "Швидке підключення до збереженого датчика ${remembered.address}",
+            timeoutMs = FAST_RECONNECT_TIMEOUT_MS,
+            onTimeout = {
+                SensorState.setStatus(
+                    "Збережений датчик не відповів; запускається BLE-пошук",
+                    connectionMode = CONNECTION_MODE_SCAN,
+                )
+                startScan()
+            },
+        )
+        return true
     }
 
     private fun startScan() {
@@ -130,6 +170,8 @@ class BleBridgeService : Service() {
         // скануємо всі пакети й зіставляємо MAC або назву в callback.
         seenDevices.clear()
         directConnectInProgress = false
+        directConnectGeneration += 1
+        activeConnectionMode = CONNECTION_MODE_SCAN
 
         val settings = ScanSettings.Builder()
             .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
@@ -142,6 +184,7 @@ class BleBridgeService : Service() {
             scannerActive = true
             SensorState.setStatus(
                 "Пошук ${AppConfig.TARGET_NAME}; сканування всіх BLE-пристроїв",
+                connectionMode = CONNECTION_MODE_SCAN,
             )
             updateNotification()
 
@@ -157,7 +200,7 @@ class BleBridgeService : Service() {
                             "Датчик не знайдено серед ${seenDevices.size} BLE-пристроїв; пряме підключення за MAC",
                         )
                     }
-                    tryDirectConnectionByMac()
+                    tryConfiguredConnectionByMac()
                 }
             }, SCAN_TIMEOUT_MS)
         } catch (error: SecurityException) {
@@ -187,8 +230,11 @@ class BleBridgeService : Service() {
     private fun isTarget(result: ScanResult): Boolean {
         val address = runCatching { result.device.address }.getOrNull()
         val name = safeDeviceName(result)
+        val saved = rememberedDevice
 
-        return address.equals(AppConfig.TARGET_MAC, ignoreCase = true) ||
+        return address.equals(saved?.address, ignoreCase = true) ||
+            address.equals(AppConfig.TARGET_MAC, ignoreCase = true) ||
+            name.equals(saved?.name, ignoreCase = true) ||
             name.equals(AppConfig.TARGET_NAME, ignoreCase = true) ||
             name?.startsWith("LYWSD03", ignoreCase = true) == true
     }
@@ -204,50 +250,106 @@ class BleBridgeService : Service() {
         }
     }
 
-    private fun tryDirectConnectionByMac() {
-        if (bluetoothGatt != null || directConnectInProgress) return
-        val adapter = bluetoothAdapter ?: run {
-            scheduleScan(10_000L)
+    private fun rememberScanResult(result: ScanResult) {
+        val address = runCatching { result.device.address }.getOrNull() ?: return
+        val name = safeDeviceName(result)
+        rememberedDevice = DeviceMemory.rememberSeen(
+            context = this,
+            address = address,
+            name = name,
+            rssi = result.rssi,
+        )
+        SensorState.setRememberedDevice(rememberedDevice)
+    }
+
+    private fun tryConfiguredConnectionByMac() {
+        val rememberedAddress = rememberedDevice?.address
+        if (rememberedAddress.equals(AppConfig.TARGET_MAC, ignoreCase = true)) {
+            fastReconnectAttempted = false
+            scheduleScan(5_000L)
             return
         }
 
+        startDirectConnection(
+            address = AppConfig.TARGET_MAC,
+            deviceName = AppConfig.TARGET_NAME,
+            rssi = null,
+            mode = CONNECTION_MODE_CONFIGURED,
+            status = "Резервне пряме BLE-підключення до ${AppConfig.TARGET_MAC}",
+            onTimeout = {
+                fastReconnectAttempted = false
+                SensorState.setStatus(
+                    "Пряме підключення не вдалося; повторний BLE-пошук",
+                    connectionMode = CONNECTION_MODE_SCAN,
+                )
+                scheduleScan(5_000L)
+            },
+        )
+    }
+
+    private fun startDirectConnection(
+        address: String,
+        deviceName: String,
+        rssi: Int?,
+        mode: String,
+        status: String,
+        timeoutMs: Long = DIRECT_CONNECT_TIMEOUT_MS,
+        onTimeout: () -> Unit,
+    ) {
+        if (bluetoothGatt != null || directConnectInProgress) return
+        val adapter = bluetoothAdapter ?: run {
+            onTimeout()
+            return
+        }
+
+        val generation = ++directConnectGeneration
         try {
             directConnectInProgress = true
-            val device = adapter.getRemoteDevice(AppConfig.TARGET_MAC)
-            SensorState.setStatus("Пряме BLE-підключення до ${AppConfig.TARGET_MAC}")
-            connectToDevice(device, null)
+            activeConnectionMode = mode
+            val device = adapter.getRemoteDevice(address)
+            SensorState.setStatus(status, connectionMode = mode)
+            connectToDevice(device, rssi, mode, deviceName)
 
             mainHandler.postDelayed({
-                if (directConnectInProgress && !SensorState.snapshot().connected) {
+                if (
+                    generation == directConnectGeneration &&
+                    directConnectInProgress &&
+                    !SensorState.snapshot().connected
+                ) {
                     directConnectInProgress = false
-                    SensorState.setStatus("Пряме підключення не вдалося; повторний BLE-пошук")
                     closeGatt()
-                    scheduleScan(5_000L)
+                    onTimeout()
                 }
-            }, DIRECT_CONNECT_TIMEOUT_MS)
+            }, timeoutMs)
         } catch (error: SecurityException) {
             directConnectInProgress = false
-            SensorState.setStatus("Android заборонив пряме BLE-підключення", error.message)
-            scheduleScan(15_000L)
+            SensorState.setStatus("Android заборонив пряме BLE-підключення", error.message, mode)
+            onTimeout()
         } catch (error: Exception) {
             directConnectInProgress = false
-            SensorState.setStatus("Помилка прямого BLE-підключення", error.message)
-            scheduleScan(15_000L)
+            SensorState.setStatus("Помилка прямого BLE-підключення", error.message, mode)
+            onTimeout()
         }
     }
 
-    private fun connectToDevice(device: BluetoothDevice, rssi: Int?) {
+    private fun connectToDevice(
+        device: BluetoothDevice,
+        rssi: Int?,
+        mode: String = CONNECTION_MODE_SCAN,
+        fallbackName: String = AppConfig.TARGET_NAME,
+    ) {
         stopScan()
         closeGatt()
 
-        val name = runCatching { device.name }.getOrNull() ?: AppConfig.TARGET_NAME
+        activeConnectionMode = mode
+        val name = runCatching { device.name }.getOrNull() ?: fallbackName
         SensorState.setConnected(
             connected = false,
             deviceName = name,
             deviceAddress = device.address,
             rssi = rssi,
         )
-        SensorState.setStatus("Підключення до $name")
+        SensorState.setStatus("Підключення до $name", connectionMode = mode)
         updateNotification()
 
         try {
@@ -258,9 +360,13 @@ class BleBridgeService : Service() {
                 BluetoothDevice.TRANSPORT_LE,
             )
         } catch (error: SecurityException) {
+            bluetoothGatt = null
+            directConnectInProgress = false
             SensorState.setStatus("Немає дозволу на BLE-підключення", error.message)
             scheduleScan(15_000L)
         } catch (error: Exception) {
+            bluetoothGatt = null
+            directConnectInProgress = false
             SensorState.setStatus("Помилка BLE-підключення", error.message)
             scheduleScan(15_000L)
         }
@@ -394,6 +500,7 @@ class BleBridgeService : Service() {
 
     private fun reconnectLater() {
         closeGatt()
+        fastReconnectAttempted = false
         reconnectAttempt += 1
         val delay = min(60_000L, 5_000L * reconnectAttempt)
         SensorState.setStatus("Повторне підключення через ${delay / 1000} с")
@@ -421,19 +528,22 @@ class BleBridgeService : Service() {
         override fun onScanResult(callbackType: Int, result: ScanResult) {
             recordScanResult(result)
             if (isTarget(result)) {
-                connectToDevice(result.device, result.rssi)
+                rememberScanResult(result)
+                connectToDevice(result.device, result.rssi, CONNECTION_MODE_SCAN)
             }
         }
 
         override fun onBatchScanResults(results: MutableList<ScanResult>) {
             results.forEach(::recordScanResult)
             results.firstOrNull(::isTarget)?.let {
-                connectToDevice(it.device, it.rssi)
+                rememberScanResult(it)
+                connectToDevice(it.device, it.rssi, CONNECTION_MODE_SCAN)
             }
         }
 
         override fun onScanFailed(errorCode: Int) {
             scannerActive = false
+            fastReconnectAttempted = false
             SensorState.setStatus("BLE-сканування завершилось помилкою $errorCode")
             scheduleScan(15_000L)
         }
@@ -441,16 +551,25 @@ class BleBridgeService : Service() {
 
     private val gattCallback = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
+            if (gatt !== bluetoothGatt) {
+                runCatching { gatt.close() }
+                return
+            }
+
             when (newState) {
                 BluetoothProfile.STATE_CONNECTED -> {
                     reconnectAttempt = 0
                     directConnectInProgress = false
+                    directConnectGeneration += 1
                     SensorState.setConnected(
                         connected = true,
                         deviceName = runCatching { gatt.device.name }.getOrNull(),
                         deviceAddress = gatt.device.address,
                     )
-                    SensorState.setStatus("Підключено; пошук GATT-сервісів")
+                    SensorState.setStatus(
+                        "Підключено; пошук GATT-сервісів",
+                        connectionMode = activeConnectionMode,
+                    )
                     updateNotification()
                     runCatching { gatt.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH) }
                     runCatching { gatt.discoverServices() }
@@ -465,7 +584,15 @@ class BleBridgeService : Service() {
         }
 
         override fun onServicesDiscovered(gatt: BluetoothGatt, status: Int) {
+            if (gatt !== bluetoothGatt) return
             if (status == BluetoothGatt.GATT_SUCCESS) {
+                rememberedDevice = DeviceMemory.rememberConnected(
+                    context = this@BleBridgeService,
+                    address = gatt.device.address,
+                    name = runCatching { gatt.device.name }.getOrNull(),
+                    rssi = SensorState.snapshot().rssi,
+                )
+                SensorState.setRememberedDevice(rememberedDevice)
                 configureGatt(gatt)
             } else {
                 SensorState.setStatus("Помилка пошуку GATT-сервісів: $status")
@@ -478,6 +605,7 @@ class BleBridgeService : Service() {
             gatt: BluetoothGatt,
             characteristic: BluetoothGattCharacteristic,
         ) {
+            if (gatt !== bluetoothGatt) return
             @Suppress("DEPRECATION")
             handlePayload(characteristic.value ?: return)
         }
@@ -487,6 +615,7 @@ class BleBridgeService : Service() {
             characteristic: BluetoothGattCharacteristic,
             value: ByteArray,
         ) {
+            if (gatt !== bluetoothGatt) return
             handlePayload(value)
         }
 
@@ -496,6 +625,7 @@ class BleBridgeService : Service() {
             characteristic: BluetoothGattCharacteristic,
             status: Int,
         ) {
+            if (gatt !== bluetoothGatt) return
             if (status == BluetoothGatt.GATT_SUCCESS) {
                 @Suppress("DEPRECATION")
                 handlePayload(characteristic.value ?: return)
@@ -508,10 +638,12 @@ class BleBridgeService : Service() {
             value: ByteArray,
             status: Int,
         ) {
+            if (gatt !== bluetoothGatt) return
             if (status == BluetoothGatt.GATT_SUCCESS) handlePayload(value)
         }
 
         override fun onReadRemoteRssi(gatt: BluetoothGatt, rssi: Int, status: Int) {
+            if (gatt !== bluetoothGatt) return
             if (status == BluetoothGatt.GATT_SUCCESS) {
                 SensorState.setConnected(
                     connected = true,
@@ -521,6 +653,28 @@ class BleBridgeService : Service() {
                 )
             }
         }
+    }
+
+    private fun forgetRememberedDeviceAndRescan() {
+        DeviceMemory.clear(this)
+        rememberedDevice = null
+        SensorState.clearRememberedDevice()
+        fastReconnectAttempted = true
+        directConnectInProgress = false
+        directConnectGeneration += 1
+        stopScan()
+        closeGatt()
+
+        if (!PermissionUtils.hasBlePermissions(this)) {
+            SensorState.setStatus("Збережений датчик видалено; надайте дозвіл Bluetooth")
+            return
+        }
+
+        SensorState.setStatus(
+            "Збережений датчик видалено; запускається новий пошук",
+            connectionMode = CONNECTION_MODE_SCAN,
+        )
+        startBleFlow()
     }
 
     private fun createNotificationChannel() {
@@ -587,10 +741,15 @@ class BleBridgeService : Service() {
     companion object {
         const val ACTION_START = "com.example.lywsdbridge.action.START"
         const val ACTION_STOP = "com.example.lywsdbridge.action.STOP"
+        const val ACTION_FORGET_DEVICE = "com.example.lywsdbridge.action.FORGET_DEVICE"
         private const val NOTIFICATION_CHANNEL_ID = "lywsd_ble_bridge"
         private const val NOTIFICATION_ID = 38039
         private const val SCAN_TIMEOUT_MS = 60_000L
         private const val DIRECT_CONNECT_TIMEOUT_MS = 20_000L
+        private const val FAST_RECONNECT_TIMEOUT_MS = 10_000L
         private const val READ_INTERVAL_MS = 60_000L
+        private const val CONNECTION_MODE_REMEMBERED = "remembered-direct"
+        private const val CONNECTION_MODE_SCAN = "scan"
+        private const val CONNECTION_MODE_CONFIGURED = "configured-direct"
     }
 }

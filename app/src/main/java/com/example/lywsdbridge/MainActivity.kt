@@ -33,6 +33,7 @@ class MainActivity : Activity() {
 
     private lateinit var statusText: TextView
     private lateinit var connectionText: TextView
+    private lateinit var rememberedText: TextView
     private lateinit var temperatureText: TextView
     private lateinit var humidityText: TextView
     private lateinit var batteryText: TextView
@@ -48,6 +49,7 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        SensorState.setRememberedDevice(DeviceMemory.load(this))
         setContentView(createContentView())
         renderState()
     }
@@ -96,6 +98,10 @@ class MainActivity : Activity() {
         card.addView(labelText("СТАН"))
         card.addView(statusText)
         card.addView(connectionText)
+        rememberedText = valueText("Збережений датчик: —", 12f, false).apply {
+            setTextIsSelectable(true)
+        }
+        card.addView(rememberedText)
         card.addView(space(14))
 
         val measurementRow = LinearLayout(this).apply {
@@ -142,6 +148,20 @@ class MainActivity : Activity() {
             clipboard.setPrimaryClip(ClipData.newPlainText("LYWSD API", url))
             Toast.makeText(this, "Адресу API скопійовано", Toast.LENGTH_SHORT).show()
         }
+        val forgetButton = actionButton("Забути збережений датчик") {
+            DeviceMemory.clear(this)
+            SensorState.clearRememberedDevice()
+
+            if (SensorState.snapshot().serviceRunning) {
+                val intent = Intent(this, BleBridgeService::class.java).apply {
+                    action = BleBridgeService.ACTION_FORGET_DEVICE
+                }
+                runCatching { startService(intent) }
+            }
+
+            toast("Збережені дані датчика видалено")
+            renderState()
+        }
         val settingsButton = actionButton("Відкрити налаштування застосунку") {
             startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
                 data = Uri.parse("package:$packageName")
@@ -153,6 +173,8 @@ class MainActivity : Activity() {
         root.addView(stopButton)
         root.addView(space(8))
         root.addView(copyButton)
+        root.addView(space(8))
+        root.addView(forgetButton)
         root.addView(space(8))
         root.addView(settingsButton)
 
@@ -256,6 +278,21 @@ class MainActivity : Activity() {
             append(if (state.connected) "Підключено" else "Не підключено")
             state.rssi?.let { append(" · RSSI $it dBm") }
             state.error?.let { append("\n$it") }
+        }
+
+        rememberedText.text = if (state.rememberedDeviceAddress != null) {
+            buildString {
+                append("Збережено: ")
+                append(state.rememberedDeviceName ?: AppConfig.TARGET_NAME)
+                append(" · ")
+                append(state.rememberedDeviceAddress)
+                state.rememberedLastConnectedAt?.let {
+                    append("\nОстаннє успішне підключення: ")
+                    append(formatTimestamp(it))
+                }
+            }
+        } else {
+            "Збережений датчик: —"
         }
 
         temperatureText.text = state.temperature?.let { "%.2f °C".format(it) } ?: "—"

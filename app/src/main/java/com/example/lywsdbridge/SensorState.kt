@@ -17,6 +17,12 @@ data class SensorSnapshot(
     val rssi: Int? = null,
     val updatedAt: String? = null,
     val error: String? = null,
+    val rememberedDeviceName: String? = null,
+    val rememberedDeviceAddress: String? = null,
+    val rememberedLastRssi: Int? = null,
+    val rememberedLastSeenAt: String? = null,
+    val rememberedLastConnectedAt: String? = null,
+    val connectionMode: String? = null,
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("ok", true)
@@ -33,6 +39,12 @@ data class SensorSnapshot(
         putNullable("rssi", rssi)
         putNullable("updated_at", updatedAt)
         putNullable("error", error)
+        putNullable("remembered_device_name", rememberedDeviceName)
+        putNullable("remembered_device_address", rememberedDeviceAddress)
+        putNullable("remembered_last_rssi", rememberedLastRssi)
+        putNullable("remembered_last_seen_at", rememberedLastSeenAt)
+        putNullable("remembered_last_connected_at", rememberedLastConnectedAt)
+        putNullable("connection_mode", connectionMode)
         put("api_local", "http://127.0.0.1:${AppConfig.HTTP_PORT}/api/latest")
         put("api_lan", NetworkUtils.latestApiUrl())
     }
@@ -57,8 +69,30 @@ object SensorState {
         }
     }
 
-    fun setStatus(status: String, error: String? = null) {
-        update { it.copy(status = status, error = error) }
+    fun setStatus(status: String, error: String? = null, connectionMode: String? = null) {
+        update {
+            it.copy(
+                status = status,
+                error = error,
+                connectionMode = connectionMode ?: it.connectionMode,
+            )
+        }
+    }
+
+    fun setRememberedDevice(device: RememberedDevice?) {
+        update {
+            it.copy(
+                rememberedDeviceName = device?.name,
+                rememberedDeviceAddress = device?.address,
+                rememberedLastRssi = device?.lastRssi,
+                rememberedLastSeenAt = device?.lastSeenAt,
+                rememberedLastConnectedAt = device?.lastConnectedAt,
+            )
+        }
+    }
+
+    fun clearRememberedDevice() {
+        setRememberedDevice(null)
     }
 
     fun setConnected(

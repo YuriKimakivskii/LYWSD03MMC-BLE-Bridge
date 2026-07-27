@@ -8,4 +8,4 @@
 6. Відкрийте **Actions → Build Android APK**.
 7. Відкрийте завершений запуск.
 8. Завантажте artifact **LYWSD-BLE-Bridge-APK**.
-9. Встановіть `LYWSD-BLE-Bridge-debug.apk` на телефон.
+9. Встановіть `LYWSD-BLE-Bridge-v1.3.0-debug.apk` на телефон.
